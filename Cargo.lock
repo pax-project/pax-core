@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "pax-core-papers"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "arxiv-tools",
  "chrono",
