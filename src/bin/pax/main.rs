@@ -8,6 +8,7 @@ use pax_core::{
 };
 
 mod exit;
+mod progress;
 mod sink;
 use exit::{Code, Failure};
 use sink::{JsonSink, Sink, TextSink};
@@ -355,6 +356,12 @@ struct Cli {
     /// for scripts and agents. Accepted before or after the command
     #[arg(long, global = true)]
     json: bool,
+    /// Report progress on stderr while the command runs: providers asked,
+    /// pages received, rate-limit waits and retries, seeds, papers, and the
+    /// commands run. With --json, every event as one {"progress": {...}}
+    /// object per line
+    #[arg(long, global = true)]
+    progress: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -528,10 +535,20 @@ async fn main() -> ExitCode {
         semantic_scholar_api_key: std::env::var("SEMANTIC_SCHOLAR_API_KEY").ok(),
         arxiv_contact: std::env::var("ARXIV_CONTACT").ok(),
     };
-    if cli.json {
-        run(cli.command, &mut JsonSink, &config).await.into()
+    let (json, progress) = (cli.json, cli.progress);
+    let code = async {
+        if json {
+            run(cli.command, &mut JsonSink, &config).await
+        } else {
+            run(cli.command, &mut TextSink, &config).await
+        }
+    };
+    if progress {
+        pax_core::events::observe(progress::sink(json), code)
+            .await
+            .into()
     } else {
-        run(cli.command, &mut TextSink, &config).await.into()
+        code.await.into()
     }
 }
 
