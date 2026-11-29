@@ -51,6 +51,7 @@ impl ArxivProvider {
         let query = ArXiv::from_args(args);
 
         let page = collect_pages(
+            ProviderId::ArXiv,
             options,
             MAX_RESULTS_PER_REQUEST as usize,
             None,

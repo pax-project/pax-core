@@ -14,6 +14,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use crate::error::PaxError;
+use crate::events::{self, Event, PaperTask};
 use crate::library::Library;
 use crate::{FetchOutcome, SyncReport, fetch_paper, nix};
 
@@ -84,18 +85,30 @@ pub fn export_pdfs(root: &Path, dir: &Path) -> Result<PdfExport, PaxError> {
     let staged_by_git = nix::staged_by_git(root, dir);
     let mut manifest = BTreeMap::new();
     let mut papers = Vec::new();
-    for paper in library.papers() {
-        let (Some(hash), true) = (&paper.artifact.hash, paper.artifact.is_local()) else {
-            continue;
-        };
-        let citation_key = &paper.local.citation_key;
-        let result = nix::local_artifact_path(hash, citation_key).and_then(|store_path| {
-            let store_path =
-                store_path.ok_or_else(|| PaxError::LocalArtifactMissing(citation_key.clone()))?;
+    let local: Vec<_> = library
+        .papers()
+        .iter()
+        .filter_map(|paper| match &paper.artifact.hash {
+            Some(hash) if paper.artifact.is_local() => Some((&paper.local.citation_key, hash)),
+            _ => None,
+        })
+        .collect();
+    let count = local.len();
+    for (index, (citation_key, hash)) in local.into_iter().enumerate() {
+        let export = || {
+            let store_path = nix::local_artifact_path(hash, citation_key)?
+                .ok_or_else(|| PaxError::LocalArtifactMissing(citation_key.clone()))?;
             let target = backup_file(dir, citation_key);
             copy(&store_path, &target)?;
             Ok(target)
-        });
+        };
+        let result = events::paper(
+            (index, count),
+            citation_key,
+            PaperTask::Export,
+            events::error,
+            export,
+        );
         if result.is_ok() {
             manifest.insert(citation_key.clone(), hash.clone());
         }
@@ -111,6 +124,9 @@ pub fn export_pdfs(root: &Path, dir: &Path) -> Result<PdfExport, PaxError> {
         path: manifest_path.clone(),
         source,
     })?;
+    events::emit(|| Event::FileWritten {
+        path: manifest_path.clone(),
+    });
     Ok(PdfExport {
         dir: dir.to_path_buf(),
         manifest: manifest_path,
@@ -149,17 +165,24 @@ pub fn sync_library_from(root: &Path, dir: &Path) -> Result<Vec<SyncReport>, Pax
     if !dir.is_dir() {
         return Err(PaxError::NotADirectory(dir.to_path_buf()));
     }
+    let count = library.papers().len();
     Ok(library
         .papers()
         .iter()
-        .map(|paper| {
+        .enumerate()
+        .map(|(index, paper)| {
             let citation_key = paper.local.citation_key.clone();
             let file = backup_file(dir, &citation_key);
+            let at = (index, count);
             let result = match &paper.artifact.hash {
                 Some(recorded) if paper.artifact.is_local() && file.is_file() => {
-                    restore(root, &citation_key, recorded, &file)
+                    events::paper(at, &citation_key, PaperTask::Restore, events::error, || {
+                        restore(root, &citation_key, recorded, &file)
+                    })
                 }
-                _ => fetch_paper(&citation_key, root),
+                _ => events::paper(at, &citation_key, PaperTask::Fetch, events::error, || {
+                    fetch_paper(&citation_key, root)
+                }),
             };
             SyncReport {
                 citation_key,

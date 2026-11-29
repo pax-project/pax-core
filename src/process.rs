@@ -5,6 +5,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::error::PaxError;
+use crate::events::{self, Event};
 
 /// Runs `cmd` to completion, capturing its output like [`Command::output`],
 /// but kills it and returns an error (built from `to_error`) instead of
@@ -12,12 +13,38 @@ use crate::error::PaxError;
 /// supplies its own `PaxError` variant (`Fetch` for `nix`, `Upload` for
 /// `gh`) so a timeout reads as belonging to the operation that hit it,
 /// rather than a generic one-size-fits-all message.
+///
+/// Every run is an [`Event::CommandStarted`] and an
+/// [`Event::CommandFinished`], whichever way it ends.
 pub(crate) fn run_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     to_error: impl Fn(String) -> PaxError,
 ) -> Result<Output, PaxError> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    events::emit(|| Event::CommandStarted {
+        program: program.clone(),
+        args: cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+    });
+    let start = Instant::now();
+    let result = run(cmd, &program, timeout, to_error);
+    events::emit(|| Event::CommandFinished {
+        program,
+        success: result.as_ref().is_ok_and(|output| output.status.success()),
+        elapsed: start.elapsed(),
+    });
+    result
+}
+
+fn run(
+    cmd: &mut Command,
+    program: &str,
+    timeout: Duration,
+    to_error: impl Fn(String) -> PaxError,
+) -> Result<Output, PaxError> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -77,6 +104,32 @@ mod tests {
         // if `wait()` after `kill()` didn't work, this would block for the
         // full 30s `sleep` instead of returning right after the deadline.
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_run_is_reported_from_start_to_finish() {
+        let recorder = std::sync::Arc::new(crate::events::tests::Recorder::default());
+        events::with_sink(recorder.clone(), || {
+            run_with_timeout(
+                Command::new("echo").arg("hi"),
+                Duration::from_secs(5),
+                PaxError::Fetch,
+            )
+        })
+        .unwrap();
+        let events = recorder.events();
+        assert_eq!(
+            events[0],
+            Event::CommandStarted {
+                program: "echo".into(),
+                args: vec!["hi".into()],
+            }
+        );
+        assert!(matches!(
+            &events[1],
+            Event::CommandFinished { program, success: true, .. } if program == "echo"
+        ));
+        assert_eq!(events.len(), 2);
     }
 
     #[test]

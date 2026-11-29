@@ -8,6 +8,7 @@ pub mod bibtex;
 mod citation_key;
 mod citations;
 pub mod error;
+pub mod events;
 pub mod exclusions;
 pub mod github;
 pub mod identity;
@@ -26,6 +27,8 @@ pub mod stats;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use events::{PaperTask, ProviderTask};
 
 pub use backup::{PdfCopy, PdfExport, default_backup_dir, export_pdfs, sync_library_from};
 pub use citations::{
@@ -134,9 +137,19 @@ async fn search_each(
     options: &SearchOptions,
     config: &Config,
 ) -> HashMap<ProviderId, Result<SearchPage, ProviderError>> {
+    let task = match field {
+        SearchField::Text => ProviderTask::Search,
+        SearchField::Author => ProviderTask::AuthorSearch,
+    };
     let mut results = HashMap::new();
     for provider in options.search_providers() {
-        let page = search_one(provider, input, field, options, config).await;
+        let page = events::reported(
+            provider,
+            task,
+            events::page_counts,
+            search_one(provider, input, field, options, config),
+        )
+        .await;
         results.insert(provider, page);
     }
     results
@@ -198,38 +211,24 @@ pub async fn search_by_doi(
 ) -> HashMap<ProviderId, Result<Vec<CandidateWork>, ProviderError>> {
     let mut results = HashMap::new();
 
-    let openalex = OpenAlexProvider::new();
-    results.insert(
-        ProviderId::OpenAlex,
-        openalex.get_by_doi(doi).await.map(|work| vec![work]),
-    );
-
-    match CrossrefProvider::new() {
-        Ok(crossref) => {
-            results.insert(
-                ProviderId::Crossref,
-                crossref.get_by_doi(doi).await.map(|work| vec![work]),
-            );
-        }
-        Err(e) => {
-            results.insert(ProviderId::Crossref, Err(e));
-        }
+    async fn by_doi<P: Provider>(
+        provider: Result<P, ProviderError>,
+        doi: &str,
+    ) -> Result<Vec<CandidateWork>, ProviderError> {
+        let provider = provider?;
+        let call = provider.get_by_doi(doi);
+        events::reported(provider.id(), ProviderTask::Doi, events::one, call)
+            .await
+            .map(|work| vec![work])
     }
 
-    match SemanticScholarProvider::new(config.semantic_scholar_api_key.as_deref()) {
-        Ok(semantic_scholar) => {
-            results.insert(
-                ProviderId::SemanticScholar,
-                semantic_scholar
-                    .get_by_doi(doi)
-                    .await
-                    .map(|work| vec![work]),
-            );
-        }
-        Err(e) => {
-            results.insert(ProviderId::SemanticScholar, Err(e));
-        }
-    }
+    let openalex = by_doi(Ok(OpenAlexProvider::new()), doi).await;
+    results.insert(ProviderId::OpenAlex, openalex);
+    let crossref = by_doi(CrossrefProvider::new(), doi).await;
+    results.insert(ProviderId::Crossref, crossref);
+    let semantic_scholar = SemanticScholarProvider::new(config.semantic_scholar_api_key.as_deref());
+    let semantic_scholar = by_doi(semantic_scholar, doi).await;
+    results.insert(ProviderId::SemanticScholar, semantic_scholar);
 
     results
 }
@@ -240,6 +239,12 @@ pub async fn resolve_candidate(
     id: &CandidateId,
     config: &Config,
 ) -> Result<CandidateWork, ProviderError> {
+    let call = lookup(id, config);
+    events::reported(id.provider, ProviderTask::Lookup, events::one, call).await
+}
+
+/// [`resolve_candidate`]'s lookup, unreported.
+async fn lookup(id: &CandidateId, config: &Config) -> Result<CandidateWork, ProviderError> {
     match id.provider {
         ProviderId::OpenAlex => OpenAlexProvider::new().get(&id.native_id).await,
         ProviderId::Crossref => CrossrefProvider::new()?.get(&id.native_id).await,
@@ -2731,10 +2736,18 @@ pub fn sync_library(root: &Path) -> Result<Vec<SyncReport>, PaxError> {
         .iter()
         .map(|p| p.local.citation_key.clone())
         .collect();
+    let count = keys.len();
     Ok(keys
         .into_iter()
-        .map(|citation_key| {
-            let result = fetch_paper(&citation_key, root);
+        .enumerate()
+        .map(|(index, citation_key)| {
+            let result = events::paper(
+                (index, count),
+                &citation_key,
+                PaperTask::Fetch,
+                events::error,
+                || fetch_paper(&citation_key, root),
+            );
             SyncReport {
                 citation_key,
                 result,
@@ -2841,6 +2854,45 @@ mod sync_tests {
         assert!(matches!(
             already_fetched.result,
             Ok(FetchOutcome::AlreadyFetched { .. })
+        ));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_paper_is_reported_from_start_to_finish() {
+        let root = scratch_dir("events");
+        fs::write(
+            nix::papers_path(&root),
+            r#"{
+  noSource = {
+    doi = null;
+    title = "No Source Paper";
+    authors = [ ];
+    year = null;
+    source_url = null;
+    hash = null;
+    tags = [ ];
+    notes = null;
+  };
+}
+"#,
+        )
+        .unwrap();
+        let recorder = std::sync::Arc::new(events::tests::Recorder::default());
+        events::with_sink(recorder.clone(), || sync_library(&root)).unwrap();
+        let started = events::Event::PaperStarted {
+            index: 0,
+            count: 1,
+            citation_key: "noSource".into(),
+            task: PaperTask::Fetch,
+        };
+        let events = recorder.events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], started);
+        assert!(matches!(
+            &events[1],
+            events::Event::PaperFinished { index: 0, count: 1, error: Some(e), .. }
+                if e.contains("noSource")
         ));
         fs::remove_dir_all(&root).unwrap();
     }
@@ -2961,7 +3013,32 @@ pub fn check_library(root: &Path) -> Result<Vec<CheckReport>, PaxError> {
 pub fn check_artifacts(root: &Path) -> Result<Vec<ArtifactCheck>, PaxError> {
     let path = nix::papers_path(root);
     let library = Library::load(&path)?;
-    Ok(library.papers().iter().map(check_paper).collect())
+    let count = library.papers().len();
+    Ok(library
+        .papers()
+        .iter()
+        .enumerate()
+        .map(|(index, paper)| {
+            events::paper(
+                (index, count),
+                &paper.local.citation_key,
+                PaperTask::Check,
+                check_problem,
+                || check_paper(paper),
+            )
+        })
+        .collect())
+}
+
+/// What's wrong with a checked artifact, for its [`Event::PaperFinished`](events::Event::PaperFinished).
+fn check_problem(check: &ArtifactCheck) -> Option<String> {
+    match &check.status {
+        CheckStatus::Mismatch { expected, actual } => {
+            Some(format!("hash mismatch: recorded {expected}, now {actual}"))
+        }
+        CheckStatus::Error(message) => Some(message.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

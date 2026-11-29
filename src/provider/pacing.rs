@@ -9,6 +9,9 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::ProviderId;
+use crate::events::{self, Event};
+
 /// When the next request may be sent.
 #[derive(Debug, Default)]
 pub(crate) struct Pacer {
@@ -39,17 +42,33 @@ impl Pacer {
 
 /// A [`Pacer`] shared by every request to one provider, whichever client
 /// value sends it.
-pub(crate) struct Paced(Mutex<Pacer>);
+pub(crate) struct Paced {
+    provider: ProviderId,
+    pacer: Mutex<Pacer>,
+}
 
 impl Paced {
-    pub(crate) const fn new() -> Self {
-        Paced(Mutex::new(Pacer::new()))
+    pub(crate) const fn new(provider: ProviderId) -> Self {
+        Paced {
+            provider,
+            pacer: Mutex::new(Pacer::new()),
+        }
+    }
+
+    /// The provider whose requests this paces.
+    pub(crate) fn provider(&self) -> ProviderId {
+        self.provider
     }
 
     /// Waits for this request's slot, `interval` after the previous one's.
+    /// A wait is an [`Event::Waiting`].
     pub(crate) async fn wait(&self, interval: Duration) {
         let wait = self.lock().reserve(Instant::now(), interval);
         if !wait.is_zero() {
+            events::emit(|| Event::Waiting {
+                provider: self.provider,
+                wait,
+            });
             tokio::time::sleep(wait).await;
         }
     }
@@ -62,7 +81,7 @@ impl Paced {
     fn lock(&self) -> std::sync::MutexGuard<'_, Pacer> {
         // The pacer is only ever left consistent, so a panic elsewhere while
         // it was held doesn't make it unusable.
-        self.0
+        self.pacer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

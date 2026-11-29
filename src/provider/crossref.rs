@@ -77,6 +77,7 @@ impl Provider for CrossrefProvider {
         // Works the language filter kept without a language to check.
         let language_unknown = Mutex::new(Vec::new());
         let page = collect_pages(
+            ProviderId::Crossref,
             options,
             MAX_PAGE_SIZE,
             Some(MAX_RETRIEVABLE),

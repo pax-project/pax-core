@@ -16,6 +16,8 @@ use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, RETRY_AFTER};
 use serde::Deserialize;
 
+use crate::events::{self, Event};
+
 use super::{
     AppliedFilter, CandidateId, CandidateWork, DocType, FilterApplication, FilterKind, Filters,
     Provider, ProviderError, ProviderId, RawPage, SearchOptions, SearchPage, YearRange,
@@ -79,6 +81,13 @@ impl DblpProvider {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse().ok())
                     .map_or(backoff, Duration::from_secs);
+                events::emit(|| Event::Retrying {
+                    provider: ProviderId::Dblp,
+                    retry: attempt + 1,
+                    max_retries: MAX_RETRIES,
+                    wait,
+                    error: format!("dblp answered {status}"),
+                });
                 tokio::time::sleep(wait).await;
                 backoff *= 2;
                 continue;
@@ -126,21 +135,28 @@ impl DblpProvider {
             return Ok(SearchPage::new(Vec::new(), Some(0), None).with_filters(plan.applied()));
         };
         let total = count(&self.select(&search.count_query()).await?)?;
-        let page = collect_pages(options, MAX_PAGE_SIZE, None, false, |offset, size| {
-            let search = &search;
-            async move {
-                if offset as u64 >= total {
-                    return Ok(RawPage::new(Vec::new(), total));
+        let page = collect_pages(
+            ProviderId::Dblp,
+            options,
+            MAX_PAGE_SIZE,
+            None,
+            false,
+            |offset, size| {
+                let search = &search;
+                async move {
+                    if offset as u64 >= total {
+                        return Ok(RawPage::new(Vec::new(), total));
+                    }
+                    let works = self
+                        .page(search, offset, size)
+                        .await?
+                        .into_iter()
+                        .map(CandidateWork::from)
+                        .collect();
+                    Ok(RawPage::new(works, total))
                 }
-                let works = self
-                    .page(search, offset, size)
-                    .await?
-                    .into_iter()
-                    .map(CandidateWork::from)
-                    .collect();
-                Ok(RawPage::new(works, total))
-            }
-        })
+            },
+        )
         .await?;
         Ok(page.with_filters(plan.applied()))
     }

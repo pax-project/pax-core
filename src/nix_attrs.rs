@@ -102,6 +102,9 @@ pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), PaxErr
     ));
     std::fs::write(&tmp_path, contents)?;
     std::fs::rename(&tmp_path, path)?;
+    crate::events::emit(|| crate::events::Event::FileWritten {
+        path: path.to_path_buf(),
+    });
     Ok(())
 }
 
@@ -402,6 +405,18 @@ pub(crate) fn take_string_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_is_reported() {
+        use crate::events::{self, Event, tests::Recorder};
+        let dir = std::env::temp_dir().join(format!("pax-attrs-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("papers.nix");
+        let recorder = std::sync::Arc::new(Recorder::default());
+        events::with_sink(recorder.clone(), || write_atomically(&path, "{\n}\n")).unwrap();
+        assert_eq!(recorder.events(), [Event::FileWritten { path }]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_bare_and_quoted_entry_keys() {

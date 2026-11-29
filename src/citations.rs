@@ -10,6 +10,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::error::PaxError;
+use crate::events::{self, Event, ProviderTask};
 use crate::exclusions::Exclusions;
 use crate::library::Library;
 use crate::merge::MergedWork;
@@ -407,8 +408,14 @@ async fn citation_lists_many<S: AsRef<str>>(
     let mut out = SeedResults::default();
     // The ids of each seed looked up in its own right, by its index.
     let mut looked_up: Vec<(usize, SeedIds)> = Vec::new();
-    for seed in seeds {
+    let count = seeds.len();
+    for (index, seed) in seeds.iter().enumerate() {
         let seed = seed.as_ref();
+        events::emit(|| Event::SeedStarted {
+            index,
+            count,
+            seed: seed.to_string(),
+        });
         // The same string as a seed already looked up needs no resolving.
         let repeat = looked_up
             .iter()
@@ -428,6 +435,13 @@ async fn citation_lists_many<S: AsRef<str>>(
                 },
             },
         };
+        events::emit(|| Event::SeedFinished {
+            index,
+            count,
+            seed: seed.to_string(),
+            same_as,
+            error: results.as_ref().err().map(ToString::to_string),
+        });
         out.seeds.push(SeedResult {
             seed: seed.to_string(),
             same_as,
@@ -457,6 +471,17 @@ enum Direction {
     Related,
 }
 
+impl Direction {
+    /// How a list in this direction is reported.
+    fn task(self) -> ProviderTask {
+        match self {
+            Direction::References => ProviderTask::References,
+            Direction::CitedBy => ProviderTask::CitedBy,
+            Direction::Related => ProviderTask::Related,
+        }
+    }
+}
+
 async fn citation_lists(
     seed: &str,
     direction: Direction,
@@ -484,11 +509,20 @@ async fn lists_for(
         }),
         Some(key) => {
             let provider = OpenAlexProvider::new();
-            let page = match direction {
-                Direction::References => provider.references_page(&key, options).await,
-                Direction::CitedBy => provider.citations_page(&key, options).await,
-                Direction::Related => provider.related_page(&key, options).await,
+            let page = async {
+                match direction {
+                    Direction::References => provider.references_page(&key, options).await,
+                    Direction::CitedBy => provider.citations_page(&key, options).await,
+                    Direction::Related => provider.related_page(&key, options).await,
+                }
             };
+            let page = events::reported(
+                ProviderId::OpenAlex,
+                direction.task(),
+                events::page_counts,
+                page,
+            )
+            .await;
             seed_error(ProviderId::OpenAlex, key, page)
         }
     };
@@ -503,11 +537,22 @@ async fn lists_for(
             match SemanticScholarProvider::new(config.semantic_scholar_api_key.as_deref()) {
                 Err(e) => Err(e.into()),
                 Ok(provider) => {
-                    let page = match direction {
-                        Direction::References => provider.references_page(&key, options).await,
-                        Direction::CitedBy => provider.citations_page(&key, options).await,
-                        Direction::Related => provider.recommendations_page(&key, options).await,
+                    let page = async {
+                        match direction {
+                            Direction::References => provider.references_page(&key, options).await,
+                            Direction::CitedBy => provider.citations_page(&key, options).await,
+                            Direction::Related => {
+                                provider.recommendations_page(&key, options).await
+                            }
+                        }
                     };
+                    let page = events::reported(
+                        ProviderId::SemanticScholar,
+                        direction.task(),
+                        events::page_counts,
+                        page,
+                    )
+                    .await;
                     seed_error(ProviderId::SemanticScholar, key, page)
                 }
             }
@@ -1247,6 +1292,77 @@ mod tests {
             }]
         );
         assert!(results.seeds[1].incomplete().is_empty());
+    }
+
+    #[test]
+    fn each_seed_is_reported_from_start_to_finish() {
+        let root =
+            std::env::temp_dir().join(format!("pax-citations-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        nix::init_library(&root).unwrap();
+        // No DOI and no arXiv source, so no provider is asked.
+        std::fs::write(
+            nix::papers_path(&root),
+            r#"{
+  hoare1978 = {
+    doi = null;
+    title = "Communicating Sequential Processes";
+    authors = [ "C. A. R. Hoare" ];
+    year = 1978;
+    source_url = null;
+    hash = null;
+    tags = [ ];
+    notes = null;
+  };
+}
+"#,
+        )
+        .unwrap();
+        let recorder = std::sync::Arc::new(crate::events::tests::Recorder::default());
+        let (config, options) = (Config::default(), SearchOptions::default());
+        let seeds = ["hoare1978", "nosuchkey2000", "hoare1978"];
+        let lookup = references_many(&seeds, &options, &root, &config);
+        let future = std::pin::pin!(events::observe(recorder.clone(), lookup));
+        let poll = future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(poll.is_ready(), "an offline lookup should finish at once");
+        let events = recorder.events();
+        assert_eq!(events.len(), 6);
+        let started = |index: usize, seed: &str| Event::SeedStarted {
+            index,
+            count: 3,
+            seed: seed.into(),
+        };
+        assert_eq!(events[0], started(0, "hoare1978"));
+        assert!(matches!(
+            &events[1],
+            Event::SeedFinished {
+                index: 0,
+                same_as: None,
+                error: None,
+                ..
+            }
+        ));
+        assert_eq!(events[2], started(1, "nosuchkey2000"));
+        assert!(matches!(
+            &events[3],
+            Event::SeedFinished {
+                index: 1,
+                error: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(events[4], started(2, "hoare1978"));
+        assert!(matches!(
+            &events[5],
+            Event::SeedFinished {
+                index: 2,
+                same_as: Some(0),
+                error: None,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

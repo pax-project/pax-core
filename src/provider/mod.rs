@@ -249,7 +249,7 @@ impl RawPage {
 /// Drives offset-based paging for a provider: calls `fetch_page(offset,
 /// page_size)` until `options.limit` works are kept, the provider's reported
 /// total or `max_retrievable` raw records are consumed, or a page comes back
-/// short.
+/// short. Each page is an [`Event::PageReceived`](crate::events::Event::PageReceived).
 ///
 /// Every request uses the same page size — bar a last one shrunk to end at
 /// `max_retrievable` — so offsets stay multiples of it,
@@ -258,6 +258,7 @@ impl RawPage {
 /// filter may keep few records per page, and small pages would then take
 /// many requests.
 pub(crate) async fn collect_pages<F, Fut>(
+    provider: ProviderId,
     options: &SearchOptions,
     max_page_size: usize,
     max_retrievable: Option<u64>,
@@ -294,8 +295,16 @@ where
             )
         });
         let page = fetch_page(consumed, size).await?;
+        let offset = consumed;
         consumed += page.fetched;
         works.extend(page.works);
+        crate::events::emit(|| crate::events::Event::PageReceived {
+            provider,
+            offset,
+            fetched: page.fetched,
+            kept: wanted.map_or(works.len(), |n| works.len().min(n)),
+            total: page.total,
+        });
 
         let raw_ceiling = max_retrievable.map_or(page.total, |max| max.min(page.total));
         let have_enough = wanted.is_some_and(|n| works.len() >= n);
@@ -535,6 +544,7 @@ mod tests {
     ) -> (SearchPage, Vec<(usize, usize)>) {
         let mut requests = Vec::new();
         let page = block_on(collect_pages(
+            ProviderId::OpenAlex,
             &options,
             max_page_size,
             max_retrievable,
@@ -597,6 +607,34 @@ mod tests {
     }
 
     #[test]
+    fn collect_pages_reports_each_page() {
+        use crate::events::{self, Event, tests::Recorder};
+        let recorder = std::sync::Arc::new(Recorder::default());
+        let options = SearchOptions::default().with_limit(Limit::Count(120));
+        events::with_sink(recorder.clone(), || {
+            page_through(options, 50, None, 1000, 900)
+        });
+        let pages: Vec<(usize, usize, usize, u64)> = recorder
+            .events()
+            .into_iter()
+            .map(|event| match event {
+                Event::PageReceived {
+                    provider: ProviderId::OpenAlex,
+                    offset,
+                    fetched,
+                    kept,
+                    total,
+                } => (offset, fetched, kept, total),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            pages,
+            [(0, 50, 50, 900), (50, 50, 100, 900), (100, 50, 120, 900)]
+        );
+    }
+
+    #[test]
     fn collect_pages_stops_on_a_short_page_even_if_the_total_says_more() {
         // Providers' totals can be estimates; a short page means there's no more.
         let options = SearchOptions::default().with_limit(Limit::All);
@@ -611,18 +649,25 @@ mod tests {
         // filter would; paging must advance by raw records, not kept ones.
         let options = SearchOptions::default().with_limit(Limit::Count(50));
         let mut requests = Vec::new();
-        let page = block_on(collect_pages(&options, 50, None, false, |offset, size| {
-            requests.push((offset, size));
-            let works: Vec<_> = (offset..offset + size)
-                .filter(|n| n % 2 == 0)
-                .map(work)
-                .collect();
-            std::future::ready(Ok(RawPage {
-                works,
-                total: 1000,
-                fetched: size,
-            }))
-        }))
+        let page = block_on(collect_pages(
+            ProviderId::OpenAlex,
+            &options,
+            50,
+            None,
+            false,
+            |offset, size| {
+                requests.push((offset, size));
+                let works: Vec<_> = (offset..offset + size)
+                    .filter(|n| n % 2 == 0)
+                    .map(work)
+                    .collect();
+                std::future::ready(Ok(RawPage {
+                    works,
+                    total: 1000,
+                    fetched: size,
+                }))
+            },
+        ))
         .unwrap();
         assert_eq!(page.retrieved(), 50);
         assert_eq!(requests, vec![(0, 50), (50, 50)]);
@@ -632,19 +677,26 @@ mod tests {
     fn collect_pages_requests_full_pages_under_a_post_filter() {
         let options = SearchOptions::default().with_limit(Limit::Count(10));
         let mut requests = Vec::new();
-        let page = block_on(collect_pages(&options, 100, None, true, |offset, size| {
-            requests.push((offset, size));
-            // Only every tenth record passes the filter.
-            let works: Vec<_> = (offset..offset + size)
-                .filter(|n| n % 10 == 0)
-                .map(work)
-                .collect();
-            std::future::ready(Ok(RawPage {
-                works,
-                total: 1000,
-                fetched: size,
-            }))
-        }))
+        let page = block_on(collect_pages(
+            ProviderId::OpenAlex,
+            &options,
+            100,
+            None,
+            true,
+            |offset, size| {
+                requests.push((offset, size));
+                // Only every tenth record passes the filter.
+                let works: Vec<_> = (offset..offset + size)
+                    .filter(|n| n % 10 == 0)
+                    .map(work)
+                    .collect();
+                std::future::ready(Ok(RawPage {
+                    works,
+                    total: 1000,
+                    fetched: size,
+                }))
+            },
+        ))
         .unwrap();
         assert_eq!(page.retrieved(), 10);
         assert_eq!(page.scanned, 100);
@@ -655,15 +707,22 @@ mod tests {
     #[test]
     fn a_post_filtered_page_is_complete_once_every_record_is_scanned() {
         let options = SearchOptions::default().with_limit(Limit::All);
-        let page = block_on(collect_pages(&options, 100, None, true, |offset, size| {
-            let end = (offset + size).min(150);
-            let works: Vec<_> = (offset..end).filter(|n| n % 10 == 0).map(work).collect();
-            std::future::ready(Ok(RawPage {
-                works,
-                total: 150,
-                fetched: end - offset,
-            }))
-        }))
+        let page = block_on(collect_pages(
+            ProviderId::OpenAlex,
+            &options,
+            100,
+            None,
+            true,
+            |offset, size| {
+                let end = (offset + size).min(150);
+                let works: Vec<_> = (offset..end).filter(|n| n % 10 == 0).map(work).collect();
+                std::future::ready(Ok(RawPage {
+                    works,
+                    total: 150,
+                    fetched: end - offset,
+                }))
+            },
+        ))
         .unwrap();
         assert_eq!(page.retrieved(), 15);
         assert_eq!(page.scanned, 150);
