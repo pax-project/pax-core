@@ -357,7 +357,11 @@ impl SearchLog {
             .create(true)
             .append(true)
             .open(&self.path)?
-            .write_all(lines.as_bytes())
+            .write_all(lines.as_bytes())?;
+        crate::events::emit(|| crate::events::Event::FileWritten {
+            path: self.path.clone(),
+        });
+        Ok(())
     }
 }
 

@@ -522,6 +522,18 @@ A paper is `{"citation_key", "alias", "title", "authors", "year", "doi", "venue"
 
 The documents are `pax_core::output` types, so another client of the library can return the same shapes; the `schemars` feature derives their JSON Schema.
 
+### Progress
+
+`--progress`, before or after the command, reports on stderr what a command is doing while it runs, so a long `refs` over many seeds or a `sync` of a big library doesn't look hung: each provider asked and how long it took, each page received, Semantic Scholar's rate-limit waits and retries, each seed and paper as `[3/20]`, and every `nix` / `git` / `gh` command run.
+
+```
+Progress: semanticscholar: searching
+Progress: semanticscholar: Semantic Scholar answered 429 …; retrying in 2.0s (retry 2 of 5)
+Progress: semanticscholar: 100 so far, of 25860780
+```
+
+With `--json`, every event is one `{"progress": {"event": "…", …}}` object per line, beside the `{"warning": …}` lines: `provider-started` / `provider-finished` (`works`, `total`, `error`, `elapsed_ms`), `page-received` (`offset`, `fetched`, `kept`, `total`), `waiting` / `retrying` (`wait_ms`), `seed-started` / `seed-finished` and `paper-started` / `paper-finished` (`index` from 0, `count`), `command-started` / `command-finished`, and `file-written`. These are `pax_core::events::Event`s: another client of the library gets the same events by handing it an `EventSink`.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

@@ -114,6 +114,7 @@ impl OpenAlexProvider {
         params.filter = (!clauses.is_empty()).then(|| clauses.join(","));
 
         let page = collect_pages(
+            ProviderId::OpenAlex,
             options,
             MAX_PAGE_SIZE,
             Some(MAX_RETRIEVABLE),

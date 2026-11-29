@@ -12,6 +12,7 @@ use super::{
     AppliedFilter, CandidateId, CandidateWork, DocType, FilterApplication, FilterKind, Filters,
     Limit, Provider, ProviderError, ProviderId, RawPage, SearchOptions, SearchPage, collect_pages,
 };
+use crate::events::{self, Event};
 
 /// Semantic Scholar's relevance search serves at most 100 papers per request.
 const MAX_PAGE_SIZE: usize = 100;
@@ -38,7 +39,7 @@ pub struct SemanticScholarProvider {
 /// IP address, or one API key), not per client value, and the library makes
 /// a fresh provider per seed, so one shared pacer is what keeps a whole
 /// multi-seed run under it.
-static PACER: Paced = Paced::new();
+static PACER: Paced = Paced::new(ProviderId::SemanticScholar);
 
 impl SemanticScholarProvider {
     /// The least time between two requests unless
@@ -121,6 +122,7 @@ impl SemanticScholarProvider {
         let post_filtered = filters.years.is_some() || filters.doc_type.is_some();
         let fields = list_fields(options);
         let page = collect_pages(
+            ProviderId::SemanticScholar,
             options,
             MAX_CITATION_PAGE_SIZE,
             Some(MAX_CITATIONS_RETRIEVABLE),
@@ -321,10 +323,18 @@ where
             Ok(value) => return Ok(value),
             Err(Failure::Final(error)) => return Err(error),
             Err(Failure::Retryable { error, .. }) if retries == MAX_RETRIES => return Err(error),
-            Err(Failure::Retryable { retry_after, .. }) => {
+            Err(Failure::Retryable { error, retry_after }) => {
                 // The next attempt's wait() waits this out, as does any other
                 // request to Semantic Scholar meanwhile.
-                pacer.hold_off(retry_after.unwrap_or(backoff));
+                let wait = retry_after.unwrap_or(backoff);
+                events::emit(|| Event::Retrying {
+                    provider: pacer.provider(),
+                    retry: retries + 1,
+                    max_retries: MAX_RETRIES,
+                    wait,
+                    error: error.to_string(),
+                });
+                pacer.hold_off(wait);
                 backoff *= 2;
                 retries += 1;
             }
@@ -521,6 +531,7 @@ impl Provider for SemanticScholarProvider {
         let publication_type = options.filters.doc_type.and_then(publication_type);
         let fields = list_fields(options);
         let page = collect_pages(
+            ProviderId::SemanticScholar,
             options,
             MAX_PAGE_SIZE,
             Some(MAX_RETRIEVABLE),
@@ -676,7 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_retry_waits_its_turn_with_the_pacer() {
-        let pacer = Paced::new();
+        let pacer = Paced::new(ProviderId::SemanticScholar);
         let interval = Duration::from_millis(40);
         let (result, sent) = attempts(&pacer, interval, 3, |_| {}).await;
         assert_eq!(result.unwrap(), 3);
@@ -694,7 +705,7 @@ mod tests {
     async fn a_retry_waits_behind_a_hold_off_from_another_request() {
         // Another request's Retry-After, set while this one is in flight,
         // holds this one's retry back too.
-        let pacer = Paced::new();
+        let pacer = Paced::new(ProviderId::SemanticScholar);
         let hold = Duration::from_millis(120);
         let (result, sent) = attempts(&pacer, Duration::ZERO, 2, |n| {
             if n == 1 {
@@ -708,7 +719,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_attempt_waits_its_turn_too() {
-        let pacer = Paced::new();
+        let pacer = Paced::new(ProviderId::SemanticScholar);
         let interval = Duration::from_millis(60);
         let start = Instant::now();
         pacer.wait(interval).await; // the run's previous request
@@ -719,15 +730,43 @@ mod tests {
 
     #[tokio::test]
     async fn retries_stop_after_the_last_and_return_its_error() {
-        let pacer = Paced::new();
+        let pacer = Paced::new(ProviderId::SemanticScholar);
         let (result, sent) = attempts(&pacer, Duration::ZERO, usize::MAX, |_| {}).await;
         assert_eq!(sent.len(), MAX_RETRIES as usize + 1);
         assert!(matches!(result, Err(ProviderError::Request(m)) if m.contains("429")));
     }
 
     #[tokio::test]
+    async fn each_retry_is_reported() {
+        use crate::events::tests::Recorder;
+        let recorder = std::sync::Arc::new(Recorder::default());
+        let pacer = Paced::new(ProviderId::SemanticScholar);
+        let (result, _) = events::observe(
+            recorder.clone(),
+            attempts(&pacer, Duration::ZERO, 3, |_| {}),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 3);
+        let retries: Vec<u32> = recorder
+            .events()
+            .into_iter()
+            .map(|event| match event {
+                Event::Retrying {
+                    provider: ProviderId::SemanticScholar,
+                    retry,
+                    max_retries: MAX_RETRIES,
+                    error,
+                    ..
+                } if error.contains("429") => retry,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(retries, [1, 2]);
+    }
+
+    #[tokio::test]
     async fn a_final_failure_is_not_retried() {
-        let pacer = Paced::new();
+        let pacer = Paced::new(ProviderId::SemanticScholar);
         let calls = Mutex::new(0);
         let result: Result<(), _> = paced_retries(&pacer, Duration::ZERO, Duration::ZERO, || {
             *calls.lock().unwrap() += 1;
